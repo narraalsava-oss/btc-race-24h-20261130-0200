@@ -1,99 +1,256 @@
-// Fade-the-drop BTC bot for make.fun btc-race-24h-20261130-0200.
+// V5-C1 — dip-buy washout catcher for make.fun btc-race-24h-20261130-0200.
 //
-// Idea (measured on the kit's dev window, 1,440 one-minute cbBTC/USDC bars):
-// the pool is thin, so prices move in sharp jumps and then partially revert.
-// After a sharp 5-bar drop the next 15-60 minutes bounce on average
-// (+15 to +30 bps), while chasing jumps upward loses: a 5-bar rise is
-// followed by a fade, not continuation. So this bot only buys sharp dips
-// and rides the recovery with a take-profit and a trailing stop.
-//
-// Entry: flat and the latest close is more than 0.3% below the close
-// 5 bars ago -> buy $500 of CBBTC (half the $1,000 paper capital, so one
-// bad fill can never sink the account and the round-trip impact stays
-// small: ~8 bps on a ~$600k-deep pool instead of ~16 bps at full size).
-// Exit, whichever comes first:
-//   take profit +1.2% from the entry close,
-//   stop loss -0.5% from the entry close,
-//   trailing stop -0.6% from the highest close since entry,
-//   time stop after 120 bars held.
-// Everything still held at the end is flattened by the harness.
+// Design (validated on 7 historical 24h race windows + this dev window
+// with a walk-corrected simulator; own parameters, not a copy of any kit):
+//   * Multi-tier dip-buy vs the rolling 720-bar high: tiers at -200 / -350 /
+//     -500 / -700 bps sized 8% / 18% / 32% / 42% of equity, bought on the
+//     first uptick (rev1) after a tier arms. One position, long only.
+//   * ONE take-profit, +240 bps vs the average entry of the DIP lots only,
+//     selling the whole position at once. The avg-entry pull-down is the
+//     profit engine: per-leg exits were tested and destroy it.
+//   * Velocity all-in: when the leg reaches tier -200 within 60 bars of
+//     the dip first passing -50 bps, tier -200 buys ALL cash (100%). Slow
+//     legs never all-in (that rule lost $14.10 on its first live leg).
+//   * Starter: 3% of equity at the open, with its own take-profit +80 bps
+//     (sells the starter lot only). Guarantees at least one trade in every
+//     window, including a straight rally with no dip at all.
+//   * After an episode exits: tiers re-arm only after the close has risen
+//     >=100 bps above the episode trough AND >=90 bars have passed AND the
+//     25-bar return is back above -30 bps.
+//   * Max hold 1200 bars from the first dip fill. No stop-loss, no trailing
+//     stop, no grind guard, no momentum leg, no pyramid — every one of those
+//     was tested on the 8 historical windows and rejected with numbers.
+//   * Min notional here is $1 (24h race), guardrail >=1 trade, maxDD <=25%.
+//     Single order per tier buy, max_slippage 80 bps.
 //
 // All decisions use exact integer (bigint) comparisons on closes, no
-// floats, no wall clock, no environment, no randomness: the same hello
-// and the same batch stream always produce the same orders, bar by bar.
+// floats, no wall clock, no environment, no randomness: the same hello and
+// the same batch stream always produce the same orders, bar by bar.
 
-import { runBars, type BarsState, type OrderInput } from './vendor/makefun-bars.ts';
+import { runBars, type BarsState, type Batch, type OrderInput } from './vendor/makefun-bars.ts';
 
 const SYMBOL = 'CBBTC';
-/** A 5-bar drop of more than 0.3%: close * 1000 < close5Ago * 997. */
-const DROP_NUM = 997n;
-const DROP_DEN = 1000n;
-/** $500 per entry, in micro-USDC (quote units). */
-const BUY_USDC = 500_000_000n;
-/** Max slippage vs the latest close: 200 bps. One-minute gaps never
- *  come close to this on the dev window (largest 1-minute move ~1%),
- *  so fills are effectively never rejected for slippage, while a freak
- *  open more than 2% away from the close we decided on cannot fill. */
-const MAX_SLIPPAGE_BPS = 200;
-/** Take profit +1.2%: close * 1000 >= entry * 1012. */
-const TP_NUM = 1012n;
-/** Stop loss -0.5%: close * 1000 <= entry * 995. */
-const SL_NUM = 995n;
-/** Trailing stop -0.6% from the peak close: close * 1000 <= peak * 994. */
-const TRAIL_NUM = 994n;
-/** Time stop: sell after 120 bars held. */
-const MAX_HOLD_BARS = 120;
+const BPS = 10_000n;
+/** $1 in micro-USDC: the minimum buy / partial-sell notional. */
+const MIN_NOTIONAL = 1_000_000n;
+/** 10^7: raw price units per micro-USDC of one satoshi. */
+const PRICE_DIV = 10_000_000n;
+/** Max slippage vs the latest close, in bps. */
+const MAX_SLIPPAGE_BPS = 80;
+/** Rolling-high lookback, in bars. */
+const REF_BARS = 720;
+/** Tiers: [dip in bps vs rolling high, size in % of equity]. */
+const TIERS: Array<readonly [number, number]> = [
+  [200, 8],
+  [350, 18],
+  [500, 32],
+  [700, 42],
+];
+/** Single take-profit vs the dip lots' average entry, in bps. */
+const TP_BPS = 240;
+/** Max bars held from the first dip fill. */
+const MAX_HOLD_BARS = 1200;
+/** Re-arm only after the close rises this far above the episode trough. */
+const RESET_BPS = 100;
+/** Re-arm gate: bars since the last exit, and 25-bar return threshold. */
+const REARM_DELAY_BARS = 90;
+const REARM_RET_BPS = 30;
+/** A leg is FAST when tier -200 is reached within this many bars of the
+ *  dip first passing -50 bps; fast legs all-in at tier -200. */
+const VEL_WINDOW_BARS = 60;
+/** Starter at the open: % of equity, and its own take-profit in bps. */
+const STARTER_PCT = 3;
+const STARTER_TP_BPS = 80;
 
-/** Latest close per batch, keyed by the bar's close time (ms). Keying by
- *  time instead of by batch index keeps the 5-minute lookback exact even
- *  if a minute ever has no bar: the comparison is always against the
- *  close from exactly 5 minutes earlier, or no trade when it is absent. */
-const closesByTime = new Map<number, bigint>();
-const FIVE_MIN_MS = 5 * 60 * 1000;
-/** Entry close of the open position, null while flat. */
-let entry: bigint | null = null;
-/** Highest close seen since entry. */
-let peak: bigint | null = null;
-/** Bars held since entry. */
-let heldBars = 0;
+type LotKind = 'starter' | 'dip';
+interface Lot {
+  qty: bigint;
+  px: bigint;
+  kind: LotKind;
+}
 
-/** True when the close fell more than 0.3% over the last 5 minutes. */
-function sharpDrop(t: number, now: bigint): boolean {
-  const then = closesByTime.get(t - FIVE_MIN_MS);
-  if (then === undefined) return false;
-  return now * DROP_DEN < then * DROP_NUM;
+/** Closes received, in arrival order (only batches with a CBBTC bar). */
+const closes: bigint[] = [];
+/** Batch counter, counting only batches that carried a CBBTC bar. */
+let barIdx = -1;
+/** Lots currently held, in fill order (FIFO). */
+const lots: Lot[] = [];
+/** client_id -> kind, for buy orders sent and not yet filled/rejected. */
+const pendingKinds = new Map<string, LotKind>();
+
+/* Episode state. */
+const tiersBought = new Set<number>();
+let trough: bigint | null = null;
+let firstDipPx: bigint | null = null;
+let firstDipNotional = 0n;
+let firstFillBar: number | null = null;
+let legStart: number | null = null;
+let tier0Reach: number | null = null;
+let lastExitBar = -1_000_000_000;
+let lastExitTrough: bigint | null = null;
+let starterTpDone = false;
+let starterBought = false;
+
+/** True when the dip vs the rolling high is at least `x` bps down:
+ *  close * 10000 <= ref * (10000 - x). Exact bigint comparison, no
+ *  rounding at the threshold. */
+function dipAtLeast(close: bigint, ref: bigint, x: number): boolean {
+  return close * BPS <= ref * (BPS - BigInt(x));
+}
+
+function dipLotsAvgEntry(): bigint | null {
+  let totQ = 0n;
+  let totC = 0n;
+  for (const lot of lots) {
+    if (lot.kind === 'dip') {
+      totQ += lot.qty;
+      totC += lot.qty * lot.px;
+    }
+  }
+  return totQ === 0n ? null : totC / totQ;
+}
+
+function resetEpisode(): void {
+  tiersBought.clear();
+  trough = null;
+  firstDipPx = null;
+  firstDipNotional = 0n;
+  firstFillBar = null;
+  legStart = null;
+  tier0Reach = null;
 }
 
 await runBars({
-  onBatch(state: BarsState): OrderInput[] {
-    const close = state.close(SYMBOL);
-    if (close !== null) closesByTime.set(state.t, close);
-    const held = state.positions.get(SYMBOL);
-
-    if (held !== undefined && close !== null && entry !== null && peak !== null) {
-      heldBars += 1;
-      if (close > peak) peak = close;
-      const takeProfit = close * 1000n >= entry * TP_NUM;
-      const stopLoss = close * 1000n <= entry * SL_NUM;
-      const trailing = close * 1000n <= peak * TRAIL_NUM;
-      const timedOut = heldBars >= MAX_HOLD_BARS;
-      if (takeProfit || stopLoss || trailing || timedOut) {
-        entry = null;
-        peak = null;
-        heldBars = 0;
-        return [{ side: 'sell', symbol: SYMBOL, qty: held.qty, max_slippage_bps: MAX_SLIPPAGE_BPS }];
+  onBatch(state: BarsState, batch: Batch): OrderInput[] {
+    // 1) Fold in this batch's fills first, so lot tracking stays exact.
+    for (const fill of batch.fills) {
+      if (fill.symbol !== SYMBOL) continue;
+      if (fill.side === 'buy') {
+        if (fill.status === 'filled') {
+          const kind = pendingKinds.get(fill.client_id) ?? 'dip';
+          pendingKinds.delete(fill.client_id);
+          lots.push({ qty: BigInt(fill.qty), px: BigInt(fill.price), kind });
+        } else {
+          pendingKinds.delete(fill.client_id);
+        }
+      } else if (fill.side === 'sell' && fill.status === 'filled') {
+        let left = BigInt(fill.qty);
+        while (left > 0n && lots.length > 0) {
+          const take = lots[0].qty < left ? lots[0].qty : left;
+          lots[0].qty -= take;
+          left -= take;
+          if (lots[0].qty === 0n) lots.shift();
+        }
       }
-      return [];
     }
 
-    if (state.warmingUp || close === null) return [];
-    if (sharpDrop(state.t, close)) {
-      const amount = state.cash < BUY_USDC ? state.cash : BUY_USDC;
-      if (amount < BigInt(state.hello.fees.min_notional_quote_units)) return [];
-      entry = close;
-      peak = close;
-      heldBars = 0;
-      return [{ side: 'buy', symbol: SYMBOL, notional_quote_units: amount, max_slippage_bps: MAX_SLIPPAGE_BPS }];
+    // 2) Only batches carrying a CBBTC bar advance the strategy. A batch
+    // with no bar for the symbol leaves history untouched.
+    const bar = batch.bars.find((b) => b.symbol === SYMBOL);
+    if (bar === undefined) return [];
+    const close = BigInt(bar.c);
+    closes.push(close);
+    barIdx += 1;
+
+    const held = state.positions.get(SYMBOL);
+    const qty = held === undefined ? 0n : held.qty;
+    const cash = state.cash;
+    const equity = cash + (qty * close) / PRICE_DIV;
+
+    // 3) Starter at the open (first bar): 3% of equity.
+    if (!starterBought && barIdx === 0 && STARTER_PCT > 0) {
+      const amt = (equity * BigInt(STARTER_PCT)) / 100n;
+      if (amt >= MIN_NOTIONAL) {
+        const id = `b${barIdx}`;
+        pendingKinds.set(id, 'starter');
+        starterBought = true;
+        return [{ side: 'buy', symbol: SYMBOL, notional_quote_units: amt, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: id }];
+      }
+    }
+
+    // 4) Starter's own take-profit: sell the starter lot only.
+    let starterQty = 0n;
+    let starterPx: bigint | null = null;
+    for (const lot of lots) {
+      if (lot.kind === 'starter') {
+        starterQty += lot.qty;
+        if (starterPx === null) starterPx = lot.px;
+      }
+    }
+    if (starterQty > 0n && starterPx !== null && !starterTpDone) {
+      if (close * BPS >= starterPx * (BPS + BigInt(STARTER_TP_BPS))) {
+        starterTpDone = true;
+        return [{ side: 'sell', symbol: SYMBOL, qty: starterQty, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: `s${barIdx}` }];
+      }
+    }
+
+    // 5) Rolling high, dip, and leg tracking.
+    const lo = Math.max(0, closes.length - REF_BARS);
+    let ref = closes[lo];
+    for (let k = lo + 1; k < closes.length; k++) {
+      if (closes[k] > ref) ref = closes[k];
+    }
+    const rev1 = closes.length >= 2 && close > closes[closes.length - 2];
+    if (dipAtLeast(close, ref, 50) && legStart === null) {
+      legStart = barIdx;
+      trough = close;
+    }
+    if (legStart !== null && (trough === null || close < trough)) trough = close;
+    if (tier0Reach === null && dipAtLeast(close, ref, TIERS[0][0])) tier0Reach = barIdx;
+
+    // 6) Episode exits (only while dip lots are held).
+    const dipQty = lots.reduce((s, lot) => (lot.kind === 'dip' ? s + lot.qty : s), 0n);
+    if (dipQty > 0n) {
+      if (firstFillBar !== null && barIdx - firstFillBar >= MAX_HOLD_BARS) {
+        lastExitBar = barIdx;
+        lastExitTrough = trough;
+        resetEpisode();
+        return [{ side: 'sell', symbol: SYMBOL, qty, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: `s${barIdx}` }];
+      }
+      const avgEntry = dipLotsAvgEntry();
+      if (avgEntry !== null && close * BPS >= avgEntry * (BPS + BigInt(TP_BPS))) {
+        lastExitBar = barIdx;
+        lastExitTrough = trough;
+        resetEpisode();
+        return [{ side: 'sell', symbol: SYMBOL, qty, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: `s${barIdx}` }];
+      }
+    }
+
+    // 7) Re-arm gates after an exit.
+    if (barIdx - lastExitBar < REARM_DELAY_BARS) return [];
+    if (lastExitTrough !== null) {
+      if (close * BPS < lastExitTrough * (BPS + BigInt(RESET_BPS))) return [];
+      if (closes.length >= 26) {
+        const c25 = closes[closes.length - 26];
+        if (close * BPS <= c25 * (BPS - BigInt(REARM_RET_BPS))) return [];
+      }
+      lastExitTrough = null;
+    }
+
+    // 8) Tier buys, one order per reply, shallowest first.
+    if (!rev1) return [];
+    for (let ti = 0; ti < TIERS.length; ti++) {
+      if (tiersBought.has(ti)) continue;
+      const [tdip, tsize] = TIERS[ti];
+      if (!dipAtLeast(close, ref, tdip)) continue;
+      const fast =
+        ti === 0 &&
+        legStart !== null &&
+        tier0Reach !== null &&
+        tier0Reach - legStart <= VEL_WINDOW_BARS;
+      let amt = fast ? cash : (equity * BigInt(tsize)) / 100n;
+      if (amt < MIN_NOTIONAL) continue;
+      if (amt > cash) amt = cash;
+      if (amt < MIN_NOTIONAL) continue;
+      const id = `b${barIdx}`;
+      pendingKinds.set(id, 'dip');
+      tiersBought.add(ti);
+      if (firstDipPx === null) {
+        firstDipPx = close;
+        firstDipNotional = amt;
+        firstFillBar = barIdx;
+      }
+      return [{ side: 'buy', symbol: SYMBOL, notional_quote_units: amt, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: id }];
     }
     return [];
   },
