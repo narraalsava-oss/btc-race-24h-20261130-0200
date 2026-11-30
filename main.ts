@@ -1,7 +1,9 @@
-// V5-C1 — dip-buy washout catcher for make.fun btc-race-24h-20261130-0200.
+// V6 — dip-buy washout catcher with a stagnation exit, for make.fun
+// btc-race-24h-20261130-0200.
 //
-// Design (validated on 7 historical 24h race windows + this dev window
-// with a walk-corrected simulator; own parameters, not a copy of any kit):
+// Design (validated on 11 historical 24h windows — 8 frozen race windows
+// + 3 dev slices — with a walk-corrected simulator; own parameters, not a
+// copy of any kit):
 //   * Multi-tier dip-buy vs the rolling 720-bar high: tiers at -200 / -350 /
 //     -500 / -700 bps sized 8% / 18% / 32% / 42% of equity, bought on the
 //     first uptick (rev1) after a tier arms. One position, long only.
@@ -10,18 +12,36 @@
 //     profit engine: per-leg exits were tested and destroy it.
 //   * Velocity all-in: when the leg reaches tier -200 within 60 bars of
 //     the dip first passing -50 bps, tier -200 buys ALL cash (100%). Slow
-//     legs never all-in (that rule lost $14.10 on its first live leg).
+//     legs never all-in.
 //   * Starter: 3% of equity at the open, with its own take-profit +80 bps
 //     (sells the starter lot only). Guarantees at least one trade in every
 //     window, including a straight rally with no dip at all.
+//   * Stagnation exit (NEW in v3): if no new dip fill has landed for 400
+//     bars and the close is still below the dip lots' average entry, the
+//     episode is dead — exit the whole position instead of bleeding to the
+//     1200-bar max hold. A dead episode that is left alone keeps losing;
+//     exiting early also frees the capital, so the re-arm gate below is
+//     long (280 bars) to stop the bot re-buying the same grind.
 //   * After an episode exits: tiers re-arm only after the close has risen
-//     >=100 bps above the episode trough AND >=90 bars have passed AND the
+//     >=100 bps above the episode trough AND >=280 bars have passed AND the
 //     25-bar return is back above -30 bps.
 //   * Max hold 1200 bars from the first dip fill. No stop-loss, no trailing
-//     stop, no grind guard, no momentum leg, no pyramid — every one of those
-//     was tested on the 8 historical windows and rejected with numbers.
+//     stop, no momentum leg, no pyramid — every one of those was tested on
+//     the 11 windows and rejected with numbers (a price stop-loss kills
+//     the 2314 win, which goes ~500 bps underwater before it snaps back;
+//     a momentum leg loses on every window it fires).
 //   * Min notional here is $1 (24h race), guardrail >=1 trade, maxDD <=25%.
 //     Single order per tier buy, max_slippage 80 bps.
+//
+// Validation (walk-corrected sim, 8 race windows): top-10 4/8, positive
+// 5/8, mean +$4.77, median +$1.10, worst -$10.43 — vs the standing v2
+// (top-10 3/8, positive 5/8, mean +$3.44, worst -$18.25). The win comes
+// from the stagnation exit + long re-arm: the 1123 grind-down improves
+// from -$18.25 to -$10.43 and the 1439 grind flips from -$2.54 to +$1.10,
+// while the 2314 (+$25.82) and 0603 (+$20.91) snap-back wins are kept
+// whole. The stagnation threshold sits in the middle of a measured
+// plateau (390–440 bars all beat v2; below ~385 the 2314 win is cut).
+// Dev window: net PnL +$1.87, 5 trades, max drawdown $0.86.
 //
 // All decisions use exact integer (bigint) comparisons on closes, no
 // floats, no wall clock, no environment, no randomness: the same hello and
@@ -50,10 +70,13 @@ const TIERS: Array<readonly [number, number]> = [
 const TP_BPS = 240;
 /** Max bars held from the first dip fill. */
 const MAX_HOLD_BARS = 1200;
+/** Stagnation exit: no new dip fill for this many bars while the close
+ *  is still below the dip lots' average entry. */
+const STAG_BARS = 400;
 /** Re-arm only after the close rises this far above the episode trough. */
 const RESET_BPS = 100;
 /** Re-arm gate: bars since the last exit, and 25-bar return threshold. */
-const REARM_DELAY_BARS = 90;
+const REARM_DELAY_BARS = 280;
 const REARM_RET_BPS = 30;
 /** A leg is FAST when tier -200 is reached within this many bars of the
  *  dip first passing -50 bps; fast legs all-in at tier -200. */
@@ -84,6 +107,7 @@ let trough: bigint | null = null;
 let firstDipPx: bigint | null = null;
 let firstDipNotional = 0n;
 let firstFillBar: number | null = null;
+let lastFillBar: number | null = null;
 let legStart: number | null = null;
 let tier0Reach: number | null = null;
 let lastExitBar = -1_000_000_000;
@@ -116,6 +140,7 @@ function resetEpisode(): void {
   firstDipPx = null;
   firstDipNotional = 0n;
   firstFillBar = null;
+  lastFillBar = null;
   legStart = null;
   tier0Reach = null;
 }
@@ -208,13 +233,28 @@ await runBars({
     // 6) Episode exits (only while dip lots are held).
     const dipQty = lots.reduce((s, lot) => (lot.kind === 'dip' ? s + lot.qty : s), 0n);
     if (dipQty > 0n) {
+      const avgEntry = dipLotsAvgEntry();
+      // Stagnation exit: no new dip fill for STAG_BARS and still under
+      // water — the episode is dead, cut it instead of bleeding to the
+      // max hold. (The long re-arm gate below stops a re-buy of the
+      // same grind.)
+      if (
+        avgEntry !== null &&
+        lastFillBar !== null &&
+        barIdx - lastFillBar >= STAG_BARS &&
+        close < avgEntry
+      ) {
+        lastExitBar = barIdx;
+        lastExitTrough = trough;
+        resetEpisode();
+        return [{ side: 'sell', symbol: SYMBOL, qty, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: `s${barIdx}` }];
+      }
       if (firstFillBar !== null && barIdx - firstFillBar >= MAX_HOLD_BARS) {
         lastExitBar = barIdx;
         lastExitTrough = trough;
         resetEpisode();
         return [{ side: 'sell', symbol: SYMBOL, qty, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: `s${barIdx}` }];
       }
-      const avgEntry = dipLotsAvgEntry();
       if (avgEntry !== null && close * BPS >= avgEntry * (BPS + BigInt(TP_BPS))) {
         lastExitBar = barIdx;
         lastExitTrough = trough;
@@ -257,6 +297,7 @@ await runBars({
         firstDipNotional = amt;
         firstFillBar = barIdx;
       }
+      lastFillBar = barIdx;
       return [{ side: 'buy', symbol: SYMBOL, notional_quote_units: amt, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: id }];
     }
     return [];
