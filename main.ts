@@ -149,6 +149,13 @@ await runBars({
     const bar = batch.bars.find((b) => b.symbol === SYMBOL);
     if (bar === undefined) return [];
     const close = BigInt(bar.c);
+    // Guard: a zero (or negative) close is a recorder artifact, not a
+    // price — one historical slice (1111[4] bar 160) carries exactly this.
+    // A 0 close would arm every tier (0 <= ref * (10000 - x) is always
+    // true), pin the episode trough at 0, and poison the leg/velocity
+    // timing. Ignoring the bar keeps history, barIdx and all derived
+    // state clean; fills folded above are real and stay folded.
+    if (close <= 0n) return [];
     closes.push(close);
     barIdx += 1;
 
