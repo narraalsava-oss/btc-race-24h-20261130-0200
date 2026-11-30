@@ -145,6 +145,32 @@ function resetEpisode(): void {
   tier0Reach = null;
 }
 
+/**
+ * Re-arm gate, checked after an exit before any new tier buy. Returns
+ * true when the bot may buy again, false while it must stay flat.
+ * Three conditions, all exact bigint comparisons:
+ *  - enough bars have passed since the last exit (REARM_DELAY_BARS);
+ *  - the close has climbed at least RESET_BPS above the episode
+ *    trough the bot exited at;
+ *  - the 25-bar return is back above -REARM_RET_BPS (no fresh leg
+ *    down is forming).
+ * Once all three pass, the remembered trough is cleared so the gate
+ * does not re-test on the next bar. If no exit trough is remembered
+ * (no exit has happened yet, or the gate already opened), the bot is
+ * free to buy.
+ */
+function rearmOpen(px: bigint): boolean {
+  if (barIdx - lastExitBar < REARM_DELAY_BARS) return false;
+  if (lastExitTrough === null) return true;
+  if (px * BPS < lastExitTrough * (BPS + BigInt(RESET_BPS))) return false;
+  if (closes.length >= 26) {
+    const quarterAgo = closes[closes.length - 26];
+    if (px * BPS <= quarterAgo * (BPS - BigInt(REARM_RET_BPS))) return false;
+  }
+  lastExitTrough = null;
+  return true;
+}
+
 await runBars({
   onBatch(state: BarsState, batch: Batch): OrderInput[] {
     // 1) Fold in this batch's fills first, so lot tracking stays exact.
@@ -230,75 +256,91 @@ await runBars({
     if (legStart !== null && (trough === null || close < trough)) trough = close;
     if (tier0Reach === null && dipAtLeast(close, ref, TIERS[0][0])) tier0Reach = barIdx;
 
-    // 6) Episode exits (only while dip lots are held).
-    const dipQty = lots.reduce((s, lot) => (lot.kind === 'dip' ? s + lot.qty : s), 0n);
+    // 6) Episode exits — only while dip lots are still held. The three
+    // exit reasons all end the episode the same way (sell the whole
+    // position, remember where and how low it ended for the re-arm
+    // gate, and wipe the episode state), so each reason is first
+    // scored as its own signal and then all three discharge through
+    // one shared exit. Scoring them separately keeps the reasons
+    // readable without duplicating the exit bookkeeping three times.
+    let dipQty = 0n;
+    for (const lot of lots) if (lot.kind === 'dip') dipQty += lot.qty;
     if (dipQty > 0n) {
       const avgEntry = dipLotsAvgEntry();
-      // Stagnation exit: no new dip fill for STAG_BARS and still under
-      // water — the episode is dead, cut it instead of bleeding to the
-      // max hold. (The long re-arm gate below stops a re-buy of the
-      // same grind.)
-      if (
+      // Dead episode: no fresh dip fill for STAG_BARS bars and the
+      // close is still under the dip lots' average entry. The grind
+      // has no snap-back coming, so cut it now instead of bleeding
+      // all the way to the max hold. The long re-arm gate below is
+      // what stops the bot re-buying the same grind afterwards.
+      const deadEpisode =
         avgEntry !== null &&
         lastFillBar !== null &&
         barIdx - lastFillBar >= STAG_BARS &&
-        close < avgEntry
-      ) {
+        close < avgEntry;
+      // Held too long: the episode has run past the max hold counted
+      // from the first dip fill.
+      const heldTooLong =
+        firstFillBar !== null && barIdx - firstFillBar >= MAX_HOLD_BARS;
+      // Target reached: the close has cleared the take-profit above
+      // the dip lots' average entry.
+      const targetReached =
+        avgEntry !== null &&
+        close * BPS >= avgEntry * (BPS + BigInt(TP_BPS));
+      if (deadEpisode || heldTooLong || targetReached) {
         lastExitBar = barIdx;
         lastExitTrough = trough;
         resetEpisode();
-        return [{ side: 'sell', symbol: SYMBOL, qty, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: `s${barIdx}` }];
-      }
-      if (firstFillBar !== null && barIdx - firstFillBar >= MAX_HOLD_BARS) {
-        lastExitBar = barIdx;
-        lastExitTrough = trough;
-        resetEpisode();
-        return [{ side: 'sell', symbol: SYMBOL, qty, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: `s${barIdx}` }];
-      }
-      if (avgEntry !== null && close * BPS >= avgEntry * (BPS + BigInt(TP_BPS))) {
-        lastExitBar = barIdx;
-        lastExitTrough = trough;
-        resetEpisode();
-        return [{ side: 'sell', symbol: SYMBOL, qty, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: `s${barIdx}` }];
+        const exitOrder: OrderInput = {
+          side: 'sell',
+          symbol: SYMBOL,
+          qty,
+          max_slippage_bps: MAX_SLIPPAGE_BPS,
+          client_id: `s${barIdx}`,
+        };
+        return [exitOrder];
       }
     }
 
-    // 7) Re-arm gates after an exit.
-    if (barIdx - lastExitBar < REARM_DELAY_BARS) return [];
-    if (lastExitTrough !== null) {
-      if (close * BPS < lastExitTrough * (BPS + BigInt(RESET_BPS))) return [];
-      if (closes.length >= 26) {
-        const c25 = closes[closes.length - 26];
-        if (close * BPS <= c25 * (BPS - BigInt(REARM_RET_BPS))) return [];
-      }
-      lastExitTrough = null;
-    }
+    // 7) Re-arm gate after an exit — stay flat until it opens.
+    if (!rearmOpen(close)) return [];
 
-    // 8) Tier buys, one order per reply, shallowest first.
+    // 8) Tier buys, one order per reply, shallowest tier first. A tier
+    // fires only on an uptick bar (rev1) once the dip has reached its
+    // level. The first tier of a fast leg takes all cash; slower legs
+    // take their fixed share of equity. A tier fires at most once per
+    // episode, and only the first dip fill of the episode stamps the
+    // episode's start (price, size, bar) for the exit rules above.
     if (!rev1) return [];
-    for (let ti = 0; ti < TIERS.length; ti++) {
-      if (tiersBought.has(ti)) continue;
-      const [tdip, tsize] = TIERS[ti];
-      if (!dipAtLeast(close, ref, tdip)) continue;
-      const fast =
-        ti === 0 &&
+    for (let n = 0; n < TIERS.length; n++) {
+      if (tiersBought.has(n)) continue;
+      const [depth, share] = TIERS[n];
+      if (!dipAtLeast(close, ref, depth)) continue;
+      const fastLeg =
+        n === 0 &&
         legStart !== null &&
         tier0Reach !== null &&
         tier0Reach - legStart <= VEL_WINDOW_BARS;
-      let amt = fast ? cash : (equity * BigInt(tsize)) / 100n;
-      if (amt < MIN_NOTIONAL) continue;
-      if (amt > cash) amt = cash;
-      if (amt < MIN_NOTIONAL) continue;
-      const id = `b${barIdx}`;
-      pendingKinds.set(id, 'dip');
-      tiersBought.add(ti);
+      let size = fastLeg ? cash : (equity * BigInt(share)) / 100n;
+      if (size < MIN_NOTIONAL) continue;
+      if (size > cash) size = cash;
+      if (size < MIN_NOTIONAL) continue;
+      const cid = `b${barIdx}`;
+      pendingKinds.set(cid, 'dip');
+      tiersBought.add(n);
       if (firstDipPx === null) {
         firstDipPx = close;
-        firstDipNotional = amt;
+        firstDipNotional = size;
         firstFillBar = barIdx;
       }
       lastFillBar = barIdx;
-      return [{ side: 'buy', symbol: SYMBOL, notional_quote_units: amt, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: id }];
+      const buyOrder: OrderInput = {
+        side: 'buy',
+        symbol: SYMBOL,
+        notional_quote_units: size,
+        max_slippage_bps: MAX_SLIPPAGE_BPS,
+        client_id: cid,
+      };
+      return [buyOrder];
     }
     return [];
   },
